@@ -6,6 +6,9 @@
 #include <QHash>
 #include <QRegularExpression>
 #include <QMetaEnum>
+#include <QFile>
+#include <QCollator>
+
 #include <unordered_set>
 
 #include <qt_windows.h>
@@ -44,6 +47,7 @@ QString stripPrefix( const QString &enumName )
 
 bool writeToFromStringImpl( QTextStream &implOut )
 {
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating enum to-from implementations";
     for ( auto &&ii : sToStringImplList )
     {
         implOut << ii.first << Qt::endl;
@@ -374,3 +378,75 @@ void updateEnumMap( const QByteArray &key, const QByteArray &metaEnumName )
     sEnumMap[ enumMapKey ] = enumMapValue;
 }
 
+std::optional< QString > findTypeLibFile( const QString &typeLibID )
+{
+    auto regLocation = QLatin1String( "HKEY_LOCAL_MACHINE\\Software\\Classes\\TypeLib\\" ) + typeLibID;
+    QSettings settings( regLocation, QSettings::NativeFormat );
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Searching Registry Location: '" << regLocation << "'";
+
+    auto versions = settings.childGroups();
+    if ( versions.isEmpty() )
+    {
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "No versions found for type id.";
+        return {};
+    }
+
+    QCollator collator;
+    collator.setNumericMode( true );   // Enable natural numeric sorting
+    std::sort(
+        versions.begin(), versions.end(),   //
+        [ & ]( const QString &s1, const QString &s2 )   //
+        {   //
+            return collator.compare( s1, s2 ) > 0;   //
+        } );
+
+    if ( versions.size() > 1 )
+    {
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Multiple versions found, checking newest versions first.";
+    }
+
+    std::optional< QString > typeLibFile;
+    for( auto ii = versions.begin(); !typeLibFile.has_value() && ( ii != versions.end() ); ++ii )
+    {
+        auto version = *ii;
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking version: '" << version << "'";
+        settings.beginGroup( version );
+
+        auto codes = settings.childGroups();
+        for ( qsizetype c = 0; !typeLibFile.has_value() && ( c < codes.size() ); ++c )
+        {
+            qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking Code '" << c << "'";
+            QString keyPrefix = QLatin1Char( '/' ) + codes.at( c ) + QLatin1String( "/" );
+            if ( QT_POINTER_SIZE == 8 )
+            {
+                auto _64bitLoc = keyPrefix + QLatin1String( "win64/." );
+                qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking for 64 bit version";
+                auto currValue = settings.value( _64bitLoc ).toString();
+                if ( QFile::exists( currValue ) )
+                {
+                    qCDebug( t42_dumpcpp ).noquote().nospace() << "FOUND: 64 bit version - '" << currValue << "'";
+                    typeLibFile = currValue;
+                }
+            }
+
+            if ( !typeLibFile.has_value() )
+            {
+                qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking for 32 bit version";
+                auto _32bitLoc = keyPrefix + QLatin1String( "win32/." );
+                auto currValue = settings.value( _32bitLoc ).toString();
+                if ( QFile::exists( currValue ) )
+                {
+                    qCDebug( t42_dumpcpp ).noquote().nospace() << "FOUND: 32 bit version - '" << currValue << "'";
+                    typeLibFile = currValue;
+                }
+            }
+        }
+        settings.endGroup();
+    }
+
+    if ( !typeLibFile.has_value() )
+    {
+        qCInfo( t42_dumpcpp ).noquote().nospace() << "No type library file found for input";
+    }
+    return typeLibFile;
+}

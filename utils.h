@@ -2,6 +2,9 @@
 #define __UTILS_H
 
 #include <QString>
+#include <QLoggingCategory>
+
+Q_DECLARE_LOGGING_CATEGORY( t42_dumpcpp )
 
 class QTextStream;
 class QMetaEnum;
@@ -12,6 +15,7 @@ void generateToFromCppEnum( QTextStream &out, const QMetaEnum &metaEnum, const Q
 bool writeToFromStringImpl( QTextStream &implOut );
 void updateEnumMap( const QByteArray &key, const QByteArray &metaEnumName );
 
+std::optional< QString > findTypeLibFile( const QString &typeLibID );
 enum ObjectCategory
 {
     DefaultObject = 0x00,
