@@ -14,6 +14,10 @@ add_executable( T42-dumpcpp
             moc.h
             utils.cpp
             utils.h
+            FindFileForTypeID.cmake
+            FindGit.cmake
+            include.cmake
+            CMakeLists.txt
 )
 
 target_link_libraries( T42-dumpcpp
