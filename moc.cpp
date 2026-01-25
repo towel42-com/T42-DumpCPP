@@ -10,7 +10,7 @@
 #include <QProcess>
 #include <QTemporaryFile>
 #include <QTextStream>
-
+#include <QRegularExpression>
 #include <private/qtools_p.h>
 
 QT_BEGIN_NAMESPACE
@@ -30,8 +30,11 @@ QByteArray setterName( const QByteArray &propertyName )
     return setter;
 }
 
-void formatCppEnum( QTextStream &str, const QMetaEnum &metaEnum )
+void formatCppEnum( QTextStream &str, const QMetaEnum &metaEnum, bool showDebugInfo )
 {
+    if ( showDebugInfo )
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Found Enum: '" << metaEnum.name() << "'";
+
     str << "    " << gOptions.enumToken() << " " << metaEnum.name() << " {" << Qt::endl;
     for ( int k = 0, last = metaEnum.keyCount() - 1; k <= last; ++k )
     {
@@ -52,7 +55,7 @@ void formatCppEnums( QTextStream &str, const QMetaObject *mo, const char *qEnumD
     for ( int e = offset; e < count; ++e )
     {
         const auto me = mo->enumerator( e );
-        formatCppEnum( str, me );
+        formatCppEnum( str, me, false );
         if ( qEnumDecl )
             str << "    " << qEnumDecl << '(' << me.name() << ")\n";
         str << '\n';
@@ -154,11 +157,7 @@ static QString mocHeader( const QMetaObject *mo, const QStringList &name, const 
 
 static QString processOutput( QByteArray output )
 {
-    for ( int c = output.size() - 1; c >= 0; --c )
-    {
-        if ( output.at( c ) == '\r' )
-            output.remove( c, 1 );
-    }
+    output.removeIf( []( char ch ) { return ch == '\r'; } );
     return QString::fromUtf8( output );
 }
 
@@ -219,6 +218,14 @@ static QString cleanCode( QString code, const QString &className, const QString 
 {
     // remove include of temp file
     code.remove( QLatin1String( "#include \"" ) + headerFileName + QLatin1String( "\"\n" ) );
+
+    QString tmpSuffix;
+    auto pos = headerFileName.lastIndexOf( '_' );
+    if ( pos != -1 )
+    {
+        tmpSuffix = headerFileName.mid( pos, 7 );
+    }
+    code.remove( tmpSuffix );
 
     const char *removeFunctions[] = { "metaObject", "qt_metacall", "qt_static_metacall" };
 

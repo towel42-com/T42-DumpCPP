@@ -13,7 +13,7 @@ QT_BEGIN_NAMESPACE
 
 QByteArray setterName( const QByteArray &propertyName );
 
-void formatCppEnum( QTextStream &str, const QMetaEnum &metaEnum );
+void formatCppEnum( QTextStream &str, const QMetaEnum &metaEnum, bool showDebugInfo );
 
 QString mocCode( const QMetaObject *, const QString &qualifiedClassName, QString *errorString );
 QT_END_NAMESPACE
