@@ -25,6 +25,9 @@
 #include <qt_windows.h>
 #include <ocidl.h>
 #include <private/qmetaobject_p.h>
+#include <QLoggingCategory>
+
+Q_LOGGING_CATEGORY( t42_dumpcpp, "T42-dumpcpp", QtMsgType::QtDebugMsg )
 
 #include <unordered_set>
 QT_BEGIN_NAMESPACE
@@ -67,15 +70,16 @@ QByteArray cleanCArrayRef( const QByteArray &parameter )
     return retVal;
 }
 
-void writeEnums( QTextStream &out, const QMetaObject *mo, const QString &nameSpace )
+void writeEnums( QTextStream &out, const QMetaObject *mo, const QString &nameSpace, bool showDebugInfo )
 {
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Writing Enums for '" << nameSpace << "'";
     // enums
     if ( gOptions.generateToFromEnum )
         out << "    template< typename T > std::optional< T > fromString( const QString & valueStr );" << Qt::endl << Qt::endl;
 
     for ( int ienum = mo->enumeratorOffset(); ienum < mo->enumeratorCount(); ++ienum )
     {
-        formatCppEnum( out, mo->enumerator( ienum ) );
+        formatCppEnum( out, mo->enumerator( ienum ), showDebugInfo );
         out << '\n';
         if ( gOptions.generateToFromEnum )
         {
@@ -107,9 +111,10 @@ void writeHeader( QTextStream &out, const QString &nameSpace, const QString &out
 
 void generateNameSpace( QTextStream &out, const QMetaObject *mo, const QString &nameSpace )
 {
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating namespace '" << nameSpace << "'";
     out << "namespace " << nameSpace << " {" << Qt::endl;
     out << Qt::endl;
-    writeEnums( out, mo, nameSpace );
+    writeEnums( out, mo, nameSpace, true );
 
     // don't close on purpose
 }
@@ -329,7 +334,7 @@ void generateClassDecl( QTextStream &out, const QMetaObject *mo, const QByteArra
 
     // enums
     if ( nameSpace.isEmpty() && !( category & OnlyInlines ) )
-        writeEnums( out, mo, QString::fromLocal8Bit( nameSpace ) );
+        writeEnums( out, mo, QString::fromLocal8Bit( nameSpace ), false );
     // QAxBase public virtual functions.
     QByteArrayList axBase_vfuncs;
     axBase_vfuncs.append( "metaObject" );
@@ -770,6 +775,8 @@ static QByteArray classNameFromTypeInfo( ITypeInfo *typeinfo )
 // Extract a list of VTable only stubs from a ITypeLib.
 static QByteArrayList vTableOnlyStubsFromTypeLib( ITypeLib *typelib, const QString &nameSpace )
 {
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating vTableOnly Stubs";
+
     QByteArrayList result;
     const QByteArray nameSpacePrefix = nameSpace.toLatin1() + "::";
     for ( UINT i = 0, typeCount = typelib->GetTypeInfoCount(); i < typeCount; ++i )
@@ -780,7 +787,9 @@ static QByteArrayList vTableOnlyStubsFromTypeLib( ITypeLib *typelib, const QStri
             ITypeInfo *typeinfo = nullptr;
             if ( SUCCEEDED( typelib->GetTypeInfo( i, &typeinfo ) && typeinfo ) )
             {
-                result.append( nameSpacePrefix + classNameFromTypeInfo( typeinfo ) );
+                auto curr = nameSpacePrefix + classNameFromTypeInfo( typeinfo );
+                result.append( curr );
+                qCDebug( t42_dumpcpp ).noquote().nospace() << "Found '" << curr << "'";
                 typeinfo->Release();
             }
         }
@@ -793,227 +802,164 @@ static const QMetaObject *baseMetaObject( ObjectCategories c )
     return c.testFlag( ActiveX ) ? &QAxBaseWidget::staticMetaObject : &QAxBaseObject::staticMetaObject;
 }
 
-bool generateTypeLibrary( QString typeLibFile )
+void generateNamespaceDecls( QTextStream &declOut, ITypeLib *typelib, QMap< QByteArray, QByteArrayList > &namespaces, const QString &libName )
 {
-    typeLibFile.replace( QLatin1Char( '/' ), QLatin1Char( '\\' ) );
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating namespace pre-declarations";
 
-    ITypeLib *typelib;
-    LoadTypeLibEx( reinterpret_cast< const wchar_t * >( typeLibFile.utf16() ), REGKIND_NONE, &typelib );
-    if ( !typelib )
-    {
-        qWarning( "dumpcpp: loading '%s' as a type library failed", qPrintable( typeLibFile ) );
-        return false;
-    }
+    const auto libNameBa = libName.toLatin1();
 
-    QString libName = gOptions.nameSpace;
-    if ( libName.isEmpty() )
+    UINT typeCount = typelib->GetTypeInfoCount();
+    QByteArrayList opaquePointerTypes;
+    declOut << Qt::endl;
+    declOut << "// Referenced namespace" << Qt::endl;
+    for ( UINT index = 0; index < typeCount; ++index )
     {
-        BSTR nameString = nullptr;
-        if ( SUCCEEDED( typelib->GetDocumentation( -1, &nameString, nullptr, nullptr, nullptr ) ) )
+        ITypeInfo *typeinfo = nullptr;
+        typelib->GetTypeInfo( index, &typeinfo );
+        if ( !typeinfo )
+            continue;
+
+        TYPEATTR *typeattr;
+        typeinfo->GetTypeAttr( &typeattr );
+        if ( !typeattr )
         {
-            libName = QString::fromWCharArray( nameString );
-            SysFreeString( nameString );
-        }
-    }
-    const QByteArray libNameBa = libName.toLatin1();
-    vTableOnlyStubs = vTableOnlyStubsFromTypeLib( typelib, libName );
-
-    QString libVersion( QLatin1String( "1.0" ) );
-
-    TLIBATTR *tlibattr = nullptr;
-    typelib->GetLibAttr( &tlibattr );
-    if ( tlibattr )
-    {
-        libVersion = QString::fromLatin1( "%1.%2" ).arg( tlibattr->wMajorVerNum ).arg( tlibattr->wMinorVerNum );
-        typelib->ReleaseTLibAttr( tlibattr );
-    }
-
-    if ( gOptions.outname.isEmpty() )
-        gOptions.outname = libName.toLower();
-
-    if ( gOptions.outname.isEmpty() )
-    {
-        qWarning( "dumpcpp: no output filename provided, and cannot deduce output filename" );
-        return false;
-    }
-
-    QMetaObject *namespaceObject = qax_readEnumInfo( typelib, nullptr );
-
-    QString classImpl;
-    QTextStream classImplOut( &classImpl );
-    QFile implFile( gOptions.outname + QLatin1String( ".cpp" ) );
-    QTextStream implOut( &implFile );
-    if ( !( gOptions.category & ( NoMetaObject | NoImplementation ) ) )
-    {
-        if ( !implFile.open( QIODevice::WriteOnly | QIODevice::Text ) )
-        {
-            qWarning( "dumpcpp: Could not open output file '%s'", qPrintable( implFile.fileName() ) );
-            return false;
+            typeinfo->Release();
+            continue;
         }
 
-        implOut << "/****************************************************************************\n"
-                   "**\n** Metadata for "
-                << libName;
-        formatCommentBlockFooter( typeLibFile, implOut );
+        TYPEKIND typekind;
+        typelib->GetTypeInfoType( index, &typekind );
 
-        implOut << "#define QAX_DUMPCPP_" << libName.toUpper() << "_NOINLINES" << Qt::endl;
+        QMetaObject *metaObject = nullptr;
 
-        implOut << "#include \"" << gOptions.outname << ".h\"" << Qt::endl;
-        implOut << "#include <OAIdl.h>" << Qt::endl;   // For IDispatch
+        // trigger meta object to collect references to other type libraries
+        QByteArray className;
+        switch ( typekind )
+        {
+            case TKIND_COCLASS:
+                metaObject = qax_readClassInfo( typelib, typeinfo, baseMetaObject( gOptions.category ) );
+                if ( metaObject )
+                {
+                    className = metaObject->className();
+                    className.prepend( "class " );
+                }
+                break;
+            case TKIND_DISPATCH:
+                metaObject = qax_readInterfaceInfo( typelib, typeinfo, baseMetaObject( gOptions.category ) );
+                if ( metaObject )
+                {
+                    className = metaObject->className();
+                    className.prepend( "class " );
+                }
+                break;
+            case TKIND_RECORD:
+            case TKIND_ENUM:
+            case TKIND_INTERFACE:   // only for forward declarations
+                {
+                    className = classNameFromTypeInfo( typeinfo );
+                    switch ( typekind )
+                    {
+                        case TKIND_RECORD:
+                            className.prepend( "struct " );
+                            break;
+                        case TKIND_ENUM:
+                            className.prepend( "enum " );
+                            break;
+                        default:
+                            break;
+                    }
+                    namespaces[ libNameBa ].append( className );
+                    if ( !isQaxQualifiedUserType( className ) )
+                        qax_qualified_usertypes << className;
+                }
+                break;
+            default:
+                break;
+        }
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Found: " << className;
 
-        implOut << Qt::endl << "using namespace " << libName << ';' << Qt::endl;
-        implOut << Qt::endl;
+        qax_deleteMetaObject( metaObject );
+        typeinfo->ReleaseTypeAttr( typeattr );
+        typeinfo->Release();
     }
 
-    QFile declFile( gOptions.outname + QLatin1String( ".h" ) );
-    QTextStream declOut( &declFile );
-    QByteArray classes;
-    QTextStream classesOut( &classes, QIODevice::WriteOnly );
-    QByteArray inlines;
-    QTextStream inlinesOut( &inlines, QIODevice::WriteOnly );
+    for ( qsizetype i = 0; i < qax_qualified_usertypes.size(); ++i )
+    {
+        QByteArray refType = qax_qualified_usertypes.at( i );
+        QByteArray refTypeLib;
+        if ( refType.contains( "::" ) )
+        {
+            refTypeLib = refType;
+            refType.remove( 0, refType.lastIndexOf( "::" ) + 2 );
+            if ( refTypeLib.contains( ' ' ) )
+            {
+                refType = refTypeLib.left( refTypeLib.indexOf( ' ' ) ) + ' ' + refType;
+            }
+            refTypeLib.truncate( refTypeLib.indexOf( "::" ) );
+            refTypeLib.remove( 0, refTypeLib.lastIndexOf( ' ' ) + 1 );
+            namespaces[ refTypeLib ].append( refType );
+        }
+        else
+        {
+            namespaces[ libNameBa ].append( refType );
+        }
+    }
 
-    QMap< QByteArray, QByteArrayList > namespaces;
+    for ( auto it = namespaces.cbegin(), end = namespaces.cend(); it != end; ++it )
+    {
+        const QByteArray &nspace = it.key();
+        if ( libName != QLatin1String( nspace ) )
+        {
+            declOut << "namespace " << nspace << " {" << Qt::endl;
+            for ( const auto &className : it.value() )
+            {
+                const auto spacePos = className.indexOf( ' ' );
+                if ( spacePos != -1 )
+                {
+                    const QByteArray name = className.mid( spacePos + 1 );
+                    if ( className.startsWith( "enum " ) )
+                    {
+                        declOut << "    " << className << " {\n" << qax_enum_values.value( nspace + "::" + name ) << "    };\n";
+                    }
+                    else
+                    {
+                        declOut << "    " << className << ";\n";
+                    }
+                    namespaceForType.insert( name, nspace );
+                }
+                else
+                {
+                    declOut << "    class " << className << ';' << Qt::endl;
+                    opaquePointerTypes.append( nspace + "::" + className );
+                    namespaceForType.insert( className, nspace );
+                    namespaceForType.insert( className + '*', nspace );
+                    namespaceForType.insert( className + "**", nspace );
+                }
+            }
+            declOut << '}' << Qt::endl << Qt::endl;
+        }
+    }
+    for ( const QByteArray &opaquePointerType : std::as_const( opaquePointerTypes ) )
+        declOut << "Q_DECLARE_OPAQUE_POINTER(" << opaquePointerType << "*)" << Qt::endl;
+    declOut << Qt::endl;
+}
 
+bool writeDeclarationFileHeader( QTextStream &declOut, QTextStream &implOut, const QString &libName, const QString &typeLibFile, ITypeLib *typelib, QMap< QByteArray, QByteArrayList > &namespaces, QMetaObject *namespaceObject )
+{
+    const auto libNameBa = libName.toLatin1();
     if ( !( gOptions.category & NoDeclaration ) )
     {
-        if ( !declFile.open( QIODevice::WriteOnly | QIODevice::Text ) )
-        {
-            qWarning( "dumpcpp: Could not open output file '%s'", qPrintable( declFile.fileName() ) );
-            return false;
-        }
-
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Writing declaration file header";
         declOut << "/****************************************************************************\n"
                    "**\n** Namespace "
                 << libName;
         formatCommentBlockFooter( typeLibFile, declOut );
 
-        QFileInfo cppFileInfo( gOptions.outname );
-        writeHeader( declOut, libName, cppFileInfo.fileName() );
+        auto headerGuard = QFileInfo( gOptions.outname ).fileName();
+        writeHeader( declOut, libName, headerGuard );
 
-        UINT typeCount = typelib->GetTypeInfoCount();
-        if ( declFile.isOpen() )
-        {
-            QByteArrayList opaquePointerTypes;
-            declOut << Qt::endl;
-            declOut << "// Referenced namespace" << Qt::endl;
-            for ( UINT index = 0; index < typeCount; ++index )
-            {
-                ITypeInfo *typeinfo = nullptr;
-                typelib->GetTypeInfo( index, &typeinfo );
-                if ( !typeinfo )
-                    continue;
+        generateNamespaceDecls( declOut, typelib, namespaces, libName );
 
-                TYPEATTR *typeattr;
-                typeinfo->GetTypeAttr( &typeattr );
-                if ( !typeattr )
-                {
-                    typeinfo->Release();
-                    continue;
-                }
-
-                TYPEKIND typekind;
-                typelib->GetTypeInfoType( index, &typekind );
-
-                QMetaObject *metaObject = nullptr;
-
-                // trigger meta object to collect references to other type libraries
-                switch ( typekind )
-                {
-                    case TKIND_COCLASS:
-                        metaObject = qax_readClassInfo( typelib, typeinfo, baseMetaObject( gOptions.category ) );
-                        break;
-                    case TKIND_DISPATCH:
-                        metaObject = qax_readInterfaceInfo( typelib, typeinfo, baseMetaObject( gOptions.category ) );
-                        break;
-                    case TKIND_RECORD:
-                    case TKIND_ENUM:
-                    case TKIND_INTERFACE:   // only for forward declarations
-                        {
-                            QByteArray className = classNameFromTypeInfo( typeinfo );
-                            switch ( typekind )
-                            {
-                                case TKIND_RECORD:
-                                    className.prepend( "struct " );
-                                    break;
-                                case TKIND_ENUM:
-                                    className.prepend( "enum " );
-                                    break;
-                                default:
-                                    break;
-                            }
-                            namespaces[ libNameBa ].append( className );
-                            if ( !isQaxQualifiedUserType( className ) )
-                                qax_qualified_usertypes << className;
-                        }
-                        break;
-                    default:
-                        break;
-                }
-                qax_deleteMetaObject( metaObject );
-                typeinfo->ReleaseTypeAttr( typeattr );
-                typeinfo->Release();
-            }
-
-            for ( qsizetype i = 0; i < qax_qualified_usertypes.size(); ++i )
-            {
-                QByteArray refType = qax_qualified_usertypes.at( i );
-                QByteArray refTypeLib;
-                if ( refType.contains( "::" ) )
-                {
-                    refTypeLib = refType;
-                    refType.remove( 0, refType.lastIndexOf( "::" ) + 2 );
-                    if ( refTypeLib.contains( ' ' ) )
-                    {
-                        refType = refTypeLib.left( refTypeLib.indexOf( ' ' ) ) + ' ' + refType;
-                    }
-                    refTypeLib.truncate( refTypeLib.indexOf( "::" ) );
-                    refTypeLib.remove( 0, refTypeLib.lastIndexOf( ' ' ) + 1 );
-                    namespaces[ refTypeLib ].append( refType );
-                }
-                else
-                {
-                    namespaces[ libNameBa ].append( refType );
-                }
-            }
-
-            for ( auto it = namespaces.cbegin(), end = namespaces.cend(); it != end; ++it )
-            {
-                const QByteArray &nspace = it.key();
-                if ( libName != QLatin1String( nspace ) )
-                {
-                    declOut << "namespace " << nspace << " {" << Qt::endl;
-                    for ( const auto &className : it.value() )
-                    {
-                        const auto spacePos = className.indexOf( ' ' );
-                        if ( spacePos != -1 )
-                        {
-                            const QByteArray name = className.mid( spacePos + 1 );
-                            if ( className.startsWith( "enum " ) )
-                            {
-                                declOut << "    " << className << " {\n" << qax_enum_values.value( nspace + "::" + name ) << "    };\n";
-                            }
-                            else
-                            {
-                                declOut << "    " << className << ";\n";
-                            }
-                            namespaceForType.insert( name, nspace );
-                        }
-                        else
-                        {
-                            declOut << "    class " << className << ';' << Qt::endl;
-                            opaquePointerTypes.append( nspace + "::" + className );
-                            namespaceForType.insert( className, nspace );
-                            namespaceForType.insert( className + '*', nspace );
-                            namespaceForType.insert( className + "**", nspace );
-                        }
-                    }
-                    declOut << '}' << Qt::endl << Qt::endl;
-                }
-            }
-            for ( const QByteArray &opaquePointerType : std::as_const( opaquePointerTypes ) )
-                declOut << "Q_DECLARE_OPAQUE_POINTER(" << opaquePointerType << "*)" << Qt::endl;
-            declOut << Qt::endl;
-        }
         generateNameSpace( declOut, namespaceObject, QString::fromUtf8( libNameBa ) );
 
         if ( gOptions.generateToFromEnum && !writeToFromStringImpl( implOut ) )
@@ -1054,7 +1000,114 @@ bool generateTypeLibrary( QString typeLibFile )
         }
 
         declOut << Qt::endl;
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Finished writing declaration file header";
     }
+    return true;
+}
+
+bool generateTypeLibrary( QString typeLibFile )
+{
+    typeLibFile.replace( QLatin1Char( '/' ), QLatin1Char( '\\' ) );
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating CPP/h for type lib file '" << typeLibFile << "'";
+
+    ITypeLib *typelib;
+    LoadTypeLibEx( reinterpret_cast< const wchar_t * >( typeLibFile.utf16() ), REGKIND_NONE, &typelib );
+    if ( !typelib )
+    {
+        qWarning( "dumpcpp: loading '%s' as a type library failed", qPrintable( typeLibFile ) );
+        return false;
+    }
+
+    QString libName = gOptions.nameSpace;
+    if ( libName.isEmpty() )
+    {
+        BSTR nameString = nullptr;
+        if ( SUCCEEDED( typelib->GetDocumentation( -1, &nameString, nullptr, nullptr, nullptr ) ) )
+        {
+            libName = QString::fromWCharArray( nameString );
+            SysFreeString( nameString );
+        }
+    }
+
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Using library name: '" << libName << "'";
+
+    const auto libNameBa = libName.toLatin1();
+    vTableOnlyStubs = vTableOnlyStubsFromTypeLib( typelib, libName );
+
+    QString libVersion( QLatin1String( "1.0" ) );
+
+    TLIBATTR *tlibattr = nullptr;
+    typelib->GetLibAttr( &tlibattr );
+    if ( tlibattr )
+    {
+        libVersion = QString::fromLatin1( "%1.%2" ).arg( tlibattr->wMajorVerNum ).arg( tlibattr->wMinorVerNum );
+        typelib->ReleaseTLibAttr( tlibattr );
+    }
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Library is version: " << libVersion;
+
+    if ( gOptions.outname.isEmpty() )
+        gOptions.outname = libName.toLower();
+
+    if ( gOptions.outname.isEmpty() )
+    {
+        qWarning( "dumpcpp: no output filename provided, and cannot deduce output filename" );
+        return false;
+    }
+
+    QMetaObject *namespaceObject = qax_readEnumInfo( typelib, nullptr );
+
+    auto implFileName = gOptions.outname + QLatin1String( ".cpp" );
+    auto declFileName = gOptions.outname + QLatin1String( ".h" );
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating Implementation File: '" << implFileName;
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating Declaration File: '" << declFileName;
+
+    QString classImpl;
+    QTextStream classImplOut( &classImpl );
+    QFile implFile( implFileName );
+    QTextStream implOut( &implFile );
+    if ( !( gOptions.category & ( NoMetaObject | NoImplementation ) ) )
+    {
+        if ( !implFile.open( QIODevice::WriteOnly | QIODevice::Text ) )
+        {
+            qWarning( "dumpcpp: Could not open output file '%s'", qPrintable( implFile.fileName() ) );
+            return false;
+        }
+
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Writing implementation file header";
+        implOut << "/****************************************************************************\n"
+                   "**\n** Metadata for "
+                << libName;
+        formatCommentBlockFooter( typeLibFile, implOut );
+
+        implOut << "#define QAX_DUMPCPP_" << libName.toUpper() << "_NOINLINES" << Qt::endl;
+
+        implOut << "#include \"" << declFileName << "\"" << Qt::endl;
+        implOut << "#include <OAIdl.h>" << Qt::endl;   // For IDispatch
+
+        implOut << Qt::endl << "using namespace " << libName << ';' << Qt::endl;
+        implOut << Qt::endl;
+    }
+
+    QFile declFile( declFileName );
+    QTextStream declOut( &declFile );
+    QByteArray classes;
+    QTextStream classesOut( &classes, QIODevice::WriteOnly );
+    QByteArray inlines;
+    QTextStream inlinesOut( &inlines, QIODevice::WriteOnly );
+
+    QMap< QByteArray, QByteArrayList > namespaces;
+
+    if ( !( gOptions.category & NoDeclaration ) )
+    {
+        if ( !declFile.open( QIODevice::WriteOnly | QIODevice::Text ) )
+        {
+            qWarning( "dumpcpp: Could not open output file '%s'", qPrintable( declFile.fileName() ) );
+            return false;
+        }
+    }
+
+    if ( !writeDeclarationFileHeader( declOut, implOut, libName, typeLibFile, typelib, namespaces, namespaceObject ) )
+        return false;
 
     QByteArrayList subtypes;
 
@@ -1096,18 +1149,22 @@ bool generateTypeLibrary( QString typeLibFile )
             }
         }
 
+        QString classType;
         switch ( typekind )
         {
             case TKIND_COCLASS:
                 metaObject = qax_readClassInfo( typelib, typeinfo, baseMetaObject( object_category ) );
+                classType = "COCLASS";
                 break;
             case TKIND_DISPATCH:
                 metaObject = qax_readInterfaceInfo( typelib, typeinfo, baseMetaObject( object_category ) );
+                classType = "DISPATCH";
                 break;
             case TKIND_INTERFACE:
                 {   // only stub: QTBUG-27792, explicitly disable copy in inherited
                     // class to make related error messages clearer
                     const QByteArray className = classNameFromTypeInfo( typeinfo );
+                    qCDebug( t42_dumpcpp ).noquote().nospace() << "Found interface class: " << className;
                     declOut << "// stub for vtable-only interface\n"
                             << "class " << className << " : public QAxObject { Q_DISABLE_COPY_MOVE(" << className << ") };\n\n";
                 }
@@ -1120,14 +1177,17 @@ bool generateTypeLibrary( QString typeLibFile )
         {
             currentTypeInfo = typeinfo;
             QByteArray className( metaObject->className() );
+
             if ( !( typeattr->wTypeFlags & TYPEFLAG_FDUAL ) && ( metaObject->propertyCount() - metaObject->propertyOffset() ) == 1 && className.contains( "Events" ) )
             {
+                qCDebug( t42_dumpcpp ).noquote().nospace() << "Skipping event interface class:" << className;
                 declOut << "// skipping event interface " << className << Qt::endl << Qt::endl;
             }
             else
             {
                 if ( declFile.isOpen() )
                 {
+                    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating Declarations for " << classType << " class:" << className;
                     if ( typeattr->wTypeFlags & TYPEFLAG_FLICENSED )
                         object_category |= Licensed;
                     if ( typekind == TKIND_COCLASS )
@@ -1147,6 +1207,7 @@ bool generateTypeLibrary( QString typeLibFile )
                 }
                 if ( implFile.isOpen() )
                 {
+                    qCDebug( t42_dumpcpp ).noquote().nospace() << "Generating Implementations for " << classType << " class:" << className;
                     QString errorString;
                     if ( !generateClassImpl( classImplOut, metaObject, className, guid.toString(), libNameBa, object_category, gOptions.useControlName, &errorString ) )
                     {
@@ -1318,127 +1379,126 @@ static void parseOptions()
         gOptions.mocExecPath = fullPath;
     }
 
-    if ( gOptions.mode == ProgramMode::GenerateMode && gOptions.typeLib.isEmpty() )
+    if ( gOptions.mode == ProgramMode::GenerateMode )
     {
-        qWarning( "dumpcpp: No object class or type library name provided.\n" );
-        parser.showHelp( 1 );
+        if ( gOptions.typeLib.isEmpty() )
+        {
+            qCWarning( t42_dumpcpp ).noquote().nospace() << "dumpcpp: No object class or type library name provided.";
+            parser.showHelp( 1 );
+        }
+        else
+        {
+            qCInfo( t42_dumpcpp ).noquote().nospace().noquote().nospace() << "Generating Source for '" << gOptions.typeLib << "'";
+        }
+    }
+    else
+    {
+        qCInfo( t42_dumpcpp ).noquote().nospace() << "Finding path for TypeLib '" << gOptions.typeLib << "'";
     }
 }
 
-int main( int argc, char **argv )
+void processTypeLib()
 {
-    if ( FAILED( CoInitializeEx( nullptr, COINIT_APARTMENTTHREADED ) ) )
-    {
-        qErrnoWarning( "CoInitializeEx() failed." );
-        return -1;
-    }
-    QCoreApplication app( argc, argv );
+    auto typeLibFile = findTypeLibFile( gOptions.typeLib );
 
-    parseOptions();
-    qax_dispatchEqualsIDispatch = gOptions.dispatchEqualsIDispatch;
-    QString typeLib = gOptions.typeLib;
+    if ( typeLibFile.has_value() )
+        fprintf( stdout, "\"%s\"\n", qPrintable( typeLibFile.value() ) );
+}
 
-    if ( gOptions.mode == ProgramMode::TypeLibID )
-    {
-        QSettings settings( QLatin1String( "HKEY_LOCAL_MACHINE\\Software\\Classes\\TypeLib\\" ) + typeLib, QSettings::NativeFormat );
-        typeLib.clear();
-        QStringList codes = settings.childGroups();
-        for ( qsizetype c = 0; c < codes.size(); ++c )
-        {
-            const QString keyPrefix = QLatin1Char( '/' ) + codes.at( c ) + QLatin1String( "/0/" );
-            if ( QT_POINTER_SIZE == 8 )
-            {
-                typeLib = settings.value( keyPrefix + QLatin1String( "win64/." ) ).toString();
-                if ( QFile::exists( typeLib ) )
-                    break;
-            }
-            typeLib = settings.value( keyPrefix + QLatin1String( "win32/." ) ).toString();
-            if ( QFile::exists( typeLib ) )
-                break;
-        }
-
-        if ( !typeLib.isEmpty() )
-            fprintf( stdout, "\"%s\"\n", qPrintable( typeLib ) );
-        return 0;
-    }
-
-    if ( typeLib.isEmpty() )
+int processGenerate()
+{
+    if ( gOptions.typeLib.isEmpty() )
     {
         qWarning( "dumpcpp: No object class or type library name provided.\n"
                   "         Use -h for help." );
         return -1;
     }
 
-    // not a file - search registry
-    if ( !QFile::exists( typeLib ) )
+    std::optional< QString > typeLibFile;
+    if ( QFile::exists( gOptions.typeLib ) )
+        typeLibFile = gOptions.typeLib;
+    else
     {
+        auto typeLibID = gOptions.typeLib;
+        // not a file - search registry
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "<input> '" << typeLibID << "': is not a file, determining type library file.";
         bool isObject = false;
-        QSettings settings( QLatin1String( "HKEY_LOCAL_MACHINE\\Software\\Classes" ), QSettings::NativeFormat );
-
         // regular string and not a file - must be ProgID
-        if ( typeLib.at( 0 ) != QLatin1Char( '{' ) )
+        if ( typeLibID.at( 0 ) != QLatin1Char( '{' ) )
         {
+            qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking if <input> is a ProgID.";
             CLSID clsid;
-            if ( CLSIDFromProgID( reinterpret_cast< const wchar_t * >( typeLib.utf16() ), &clsid ) != S_OK )
+            if ( CLSIDFromProgID( reinterpret_cast< const wchar_t * >( typeLibID.utf16() ), &clsid ) != S_OK )
             {
-                qWarning( "dumpcpp: '%s' is not a type library and not a registered ProgID", qPrintable( typeLib ) );
+                qWarning( "dumpcpp: '%s' is not a type library and not a registered ProgID", qPrintable( typeLibID ) );
                 return -2;
             }
-            typeLib = QUuid( clsid ).toString();
+            typeLibID = QUuid( clsid ).toString();
             isObject = true;
+            qCDebug( t42_dumpcpp ).noquote().nospace() << "<input> is a ProgID.";
         }
 
         // check if CLSID
         if ( !isObject )
         {
-            QVariant test = settings.value( QLatin1String( "/CLSID/" ) + typeLib + QLatin1String( "/." ) );
+            qCDebug( t42_dumpcpp ).noquote().nospace() << "Checking if <input> is a CLSID.";
+
+            QSettings settings( QLatin1String( "HKEY_LOCAL_MACHINE\\Software\\Classes" ), QSettings::NativeFormat );
+            auto test = settings.value( QLatin1String( "/CLSID/" ) + typeLibID + QLatin1String( "/." ) );
             isObject = test.isValid();
+            if ( isObject )
+            {
+                qCDebug( t42_dumpcpp ).noquote().nospace() << "<input> is a CLSID.";
+                typeLibID = settings.value( QLatin1String( "/CLSID/" ) + typeLibID + QLatin1String( "/Typelib/." ) ).toString();
+            }
         }
 
         // search typelib ID for CLSID
-        if ( isObject )
-            typeLib = settings.value( QLatin1String( "/CLSID/" ) + typeLib + QLatin1String( "/Typelib/." ) ).toString();
-
-        // interpret input as type library ID
-        QString key = QLatin1String( "/TypeLib/" ) + typeLib;
-        settings.beginGroup( key );
-        QStringList versions = settings.childGroups();
-        QStringList codes;
-        if ( !versions.isEmpty() )
+        if ( !isObject )
         {
-            settings.beginGroup( QLatin1Char( '/' ) + versions.last() );
-            codes = settings.childGroups();
-            key += QLatin1Char( '/' ) + versions.last();
-            settings.endGroup();
+            qCDebug( t42_dumpcpp ).noquote().nospace() << "<input> is a type library ID.";
         }
-        settings.endGroup();
 
-        for ( qsizetype c = 0; c < codes.size(); ++c )
-        {
-            const QString keyPrefix = key + QLatin1Char( '/' ) + codes.at( c ) + QLatin1Char( '/' );
-            if ( QT_POINTER_SIZE == 8 )
-            {
-                typeLib = settings.value( keyPrefix + QLatin1String( "win64/." ) ).toString();
-                if ( QFile::exists( typeLib ) )
-                    break;
-            }
-            typeLib = settings.value( keyPrefix + QLatin1String( "win32/." ) ).toString();
-            if ( QFile::exists( typeLib ) )
-                break;
-        }
+        qCDebug( t42_dumpcpp ).noquote().nospace() << "Using type library ID: '" << typeLibID << "'";
+        typeLibFile = findTypeLibFile( typeLibID );
     }
 
-    if ( !QFile::exists( typeLib ) )
+    if ( !typeLibFile.has_value() || ( !QFile::exists( typeLibFile.value() ) ) )
     {
-        qWarning( "dumpcpp: type library '%s' not found", qPrintable( typeLib ) );
+        if ( typeLibFile.has_value() )
+            qWarning( "dumpcpp: type library '%s' not found", qPrintable( typeLibFile.value() ) );
+        else
+            qWarning( "dumpcpp: type library could not be determined" );
         return -2;
     }
 
-    if ( !generateTypeLibrary( typeLib ) )
+    qCDebug( t42_dumpcpp ).noquote().nospace() << "Using type library: '" << typeLibFile.value() << "'";
+
+    if ( !generateTypeLibrary( typeLibFile.value() ) )
     {
-        qWarning( "dumpcpp: error processing type library '%s'", qPrintable( typeLib ) );
+        qWarning( "dumpcpp: error processing type library '%s'", qPrintable( typeLibFile.value() ) );
         return -1;
     }
-
     return 0;
+}
+
+int main( int argc, char **argv )
+{
+    if ( FAILED( CoInitializeEx( nullptr, COINIT_APARTMENTTHREADED ) ) )
+    {
+        qErrnoWarning( GetLastError(), "CoInitializeEx() failed." );
+        return -1;
+    }
+    QCoreApplication app( argc, argv );
+
+    parseOptions();
+
+    qax_dispatchEqualsIDispatch = gOptions.dispatchEqualsIDispatch;
+    if ( gOptions.mode == ProgramMode::TypeLibID )
+    {
+        processTypeLib();
+        return 0;
+    }
+
+    return processGenerate();
 }
